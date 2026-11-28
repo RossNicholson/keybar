@@ -38,8 +38,8 @@ targets:
       path: KeyBar/Info.plist
       properties:
         CFBundleDisplayName: KeyBar
-        CFBundleShortVersionString: "1.5.3"
-        CFBundleVersion: "19"
+        CFBundleShortVersionString: "1.5.4"
+        CFBundleVersion: "20"
         LSUIElement: true
         NSHighResolutionCapable: true
         LSMinimumSystemVersion: "14.0"
