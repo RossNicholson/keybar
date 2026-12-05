@@ -30,14 +30,14 @@ enum Sender {
             // `secret put` offers to create a Worker that doesn't exist, and
             // would take the key as the answer: make sure it's there first
             try run(wrangler.path, wrangler.prefix + ["secret", "list", "--name", destination.target], input: nil,
-                    failure: "Cloudflare has no Worker called \(destination.target) that wrangler can see")
+                    failure: { lookupFailure(worker: true, target: destination.target, said: $0) })
             try run(wrangler.path, wrangler.prefix + ["secret", "put", destination.secretName, "--name", destination.target],
                     input: value)
             return "\(destination.secretName) is set on the Worker \(destination.target)."
         case .cloudflarePages:
             let wrangler = try wranglerCommand()
             try run(wrangler.path, wrangler.prefix + ["pages", "secret", "list", "--project-name", destination.target], input: nil,
-                    failure: "Cloudflare has no Pages project called \(destination.target) that wrangler can see")
+                    failure: { lookupFailure(worker: false, target: destination.target, said: $0) })
             try run(wrangler.path, wrangler.prefix + ["pages", "secret", "put", destination.secretName,
                                                       "--project-name", destination.target], input: value)
             return "\(destination.secretName) is set on the Pages project \(destination.target)."
@@ -51,6 +51,38 @@ enum Sender {
         return output.split(whereSeparator: \.isNewline).map(String.init).sorted {
             $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
         }
+    }
+
+    /// What to say when checking a Worker or Pages project first fails. Only
+    /// claim it doesn't exist when wrangler says so: it also fails for other
+    /// reasons (not logged in, no network, a folder it can't write to)
+    static func lookupFailure(worker: Bool, target: String, said: String) -> String {
+        let what = worker ? "Worker" : "Pages project"
+        let lower = said.lowercased()
+        if lower.contains("not found") || lower.contains("does not exist") {
+            return "Cloudflare has no \(what) called \(target) that wrangler can see"
+        }
+        return "wrangler couldn't check the \(what) \(target)"
+    }
+
+    /// The tool's last few lines, without colour codes (wrangler colours its
+    /// errors even when asked not to)
+    static func summary(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{1B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
+            .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.suffix(3).joined(separator: " ")
+    }
+
+    /// The folder tools run in. Not `/`, where KeyBar itself starts: wrangler
+    /// writes a .wrangler cache folder wherever it runs, and fails if it can't.
+    /// Empty, so no project's wrangler.toml or .env is picked up by accident
+    static var workingDirectory: URL {
+        let fm = FileManager.default
+        let caches = (try? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+            ?? fm.temporaryDirectory
+        let folder = caches.appendingPathComponent("KeyBar", isDirectory: true).appendingPathComponent("tools", isDirectory: true)
+        if (try? fm.createDirectory(at: folder, withIntermediateDirectories: true)) != nil { return folder }
+        return fm.temporaryDirectory
     }
 
     // MARK: - Running tools
@@ -86,14 +118,16 @@ enum Sender {
 
     @discardableResult
     private static func run(_ executable: String, _ arguments: [String], input: String?,
-                            failure: String? = nil) throws -> String {
+                            failure: ((String) -> String)? = nil) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.currentDirectoryURL = workingDirectory
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = searchPath.joined(separator: ":")
         // No colours, prompts or update checks: it's not a terminal
         environment["NO_COLOR"] = "1"
+        environment["FORCE_COLOR"] = "0"
         environment["GH_PROMPT_DISABLED"] = "1"
         environment["GH_NO_UPDATE_NOTIFIER"] = "1"
         environment["WRANGLER_SEND_METRICS"] = "false"
@@ -124,12 +158,10 @@ enum Sender {
         group.wait()
         let output = String(decoding: out, as: UTF8.self)
         guard process.terminationStatus == 0 else {
-            let said = String(decoding: err.isEmpty ? out : err, as: UTF8.self)
-                .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }.suffix(3).joined(separator: " ")
+            let said = summary(String(decoding: err.isEmpty ? out : err, as: UTF8.self))
             // Whatever the tool says, it never gets the value to repeat back
             let detail = input.map { said.replacingOccurrences(of: $0, with: "[REDACTED]") } ?? said
-            throw Failure.failed((failure.map { $0 + ". " } ?? "") + (detail.isEmpty ? "It stopped with exit \(process.terminationStatus)." : detail))
+            throw Failure.failed((failure.map { $0(detail) + ". " } ?? "") + (detail.isEmpty ? "It stopped with exit \(process.terminationStatus)." : detail))
         }
         return output
     }
